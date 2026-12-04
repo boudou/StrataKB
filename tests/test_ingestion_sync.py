@@ -704,9 +704,9 @@ def test_tool_description_names_the_csv_row_limit():
         register_knowledge_tools(mcp, "postgresql://unused")
         return mcp._tool_manager.get_tool("strata_ingest_documents").description
 
-    assert f"A CSV over {csv_parser.MAX_ROWS:,} rows" in description()
+    assert f"a CSV over {csv_parser.MAX_ROWS:,} rows" in description()
     with patch.object(csv_parser, "MAX_ROWS", 1_234):
-        assert "A CSV over 1,234 rows" in description()
+        assert "a CSV over 1,234 rows" in description()
 
 
 def test_tool_description_names_every_flag_cause():
@@ -726,7 +726,8 @@ def test_tool_description_names_every_flag_cause():
     text = description()
     for reason in get_args(FlagReason):
         assert f'"{reason}"' in text
-    assert "A CSV over 10,000 rows" in text
+    assert "a CSV over 10,000 rows" in text
+    assert '": A CSV' not in text
     assert "10,000 entries" in text
     assert "9 levels" in text
     assert "15 properties" in text
@@ -739,7 +740,7 @@ def test_tool_description_names_every_flag_cause():
         patch.object(yaml_parser, "MAX_SCHEMA_PROPERTIES", 11),
     ):
         text = description()
-    assert "A CSV over 1,234 rows" in text
+    assert "a CSV over 1,234 rows" in text
     assert "4,321 entries" in text
     assert "7 levels" in text
     assert "11 properties" in text

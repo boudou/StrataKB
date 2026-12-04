@@ -302,6 +302,42 @@ async def test_flagged_row_carries_the_count_left_out(folder_db_url, tmp_path, c
     assert rows["notes.md"]["count"] is None
 
 
+async def test_json_flagged_rows_match_flagged_rows(folder_db_url, tmp_path, cleanup):
+    from stratakb import cli
+
+    root = tmp_path / "docs"
+    write_file(root / "codes.csv", "Code,Name\nA1,One\nA2,Two\nA3,Three\n")
+    write_file(root / "sub" / "more.csv", "Code,Name\nB1,One\nB2,Two\n")
+    write_file(root / "notes.md")
+    name = unique_layer_name()
+    cleanup.append(name)
+    results = []
+    real_ingest = add_folder.ingest_documents
+
+    async def spy(*args, **kwargs):
+        result = await real_ingest(*args, **kwargs)
+        results.append(result)
+        return result
+
+    with (
+        patch("stratakb.knowledge.parsers.csv_parser.MAX_ROWS", 1),
+        patch("stratakb.knowledge.add_folder.ingest_documents", spy),
+    ):
+        _, report = await _run(folder_db_url, root, Options(name=name))
+
+    def by_file(rows):
+        return sorted(rows, key=lambda r: r["file"])
+
+    json_rows = [
+        {"file": r["path"], "reason": r["reason"], "count": r["count"]}
+        for r in json.loads(cli.render_json(report))["files"]
+        if r["outcome"] == "flagged"
+    ]
+    assert len(results) == 1
+    assert len(json_rows) == 2
+    assert by_file(json_rows) == by_file(results[0].flagged_rows())
+
+
 async def test_default_name_is_the_folder_slug(folder_db_url, tmp_path, cleanup):
     folder = f"Add-Test {uuid4().hex[:8]}"
     root = tmp_path / folder
