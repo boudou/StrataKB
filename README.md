@@ -38,7 +38,7 @@ uv sync
 uv run stratakb db up        # a local database in Docker, on 127.0.0.1:5433
 ```
 
-Run `uv run stratakb db up` again any time: it starts the database if it was stopped and keeps the data. `uv run stratakb db down` stops it. If it prints a `DATABASE_URL=` line, put that line where it says.
+Run `uv run stratakb db up` again any time: it starts the database if it was stopped and keeps the data. `uv run stratakb db down` stops it. If it prints a `DATABASE_URL=` line, put that line where it says. `uv run stratakb --version` prints the installed version.
 
 ### 2. Add a folder
 
@@ -180,9 +180,9 @@ Dotted paths are blocked by `STRATA_LOCAL_ONLY=true`. The rewrite and embedding 
 
 With `STRATA_LOCAL_ONLY=true` the server refuses to start while any blocked path is configured, and the error names each setting that caused it. `strata_search`, `strata_ask`, query rewriting, `strata_ingest_documents` and `strata_apply_preset` use the embedding, search, rewrite and answer settings the server started with: editing those in a config file while the server runs changes nothing for them until you restart it. That includes the switch: turning `STRATA_LOCAL_ONLY` on in a config file protects a running server only after a restart. The same goes for `STRATA_USER` and `STRATA_ROLE`: one server has one identity, used for every tool call, the audit log and `strata_admin_health`, and changing either takes a restart. Two things are read from the config files later: the cache settings when the cache is first built, and the switch itself when a model has to be loaded and is not in the cache. The Hugging Face libraries run offline and load the embedding and reranking models from local files only; a model that is not installed fails with a message that says how to install it (`uv run hf download <model>` on a machine that may download, or `EMBEDDING_MODEL` / `RERANKING_MODEL` set to a folder that holds it). The switch does not cover the database: `DATABASE_URL` may point at a shared database on purpose. Every embedding path (`strata_search`, `strata_ask`, `strata_ingest_documents`, `strata_apply_preset`, `stratakb add`, `scripts/apply_preset.py`) checks its setup before any work: an unknown `EMBEDDING_BACKEND`, `openai` without `OPENAI_API_KEY` or `EMBEDDING_BASE_URL`, or a blocked path fails, naming the setting. `stratakb add` exits `2` (`--json` `reason`: `local_only` or `embedding_setup`). The OpenAI and Anthropic SDKs also read `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL`; StrataKB treats them as the destination of those paths, and `STRATA_LOCAL_ONLY` checks them too. Requests to `EMBEDDING_BASE_URL` and `QUERY_REWRITE_BASE_URL` never carry `OPENAI_API_KEY`, `OPENAI_ADMIN_KEY`, `OPENAI_ORG_ID` or `OPENAI_PROJECT_ID`.
 
-`strata_admin_health` always lists the switch (`local_only`) and the active outbound providers (`outbound`: provider, purpose, what it sends, destination host and the setting that turns it on), whether the switch is on or not. It never shows keys, credentials, paths or ports. The report shows the settings the server started with. `strata_admin_health` also reports `version`, the StrataKB version, which is the version the server gives a client when it connects.
+`strata_admin_health` always lists the switch (`local_only`) and the active outbound providers (`outbound`: provider, purpose, what it sends, destination host and the setting that turns it on), whether the switch is on or not. It never shows keys, credentials, paths or ports. The report shows the settings the server started with. `strata_admin_health` also reports `version`, the StrataKB version, also sent to clients when they connect.
 
-The tool hints a client sees follow the same report. With an outbound embedding provider, `strata_search`, `strata_ask`, `strata_ingest_documents` and `strata_apply_preset` declare `openWorldHint: true`; with outbound query rewriting, `strata_ask` does. Every other tool, and every tool when nothing is outbound or `STRATA_LOCAL_ONLY` is on, declares `openWorldHint: false`.
+Tool hints follow the same report: an outbound embedding provider sets `openWorldHint: true` on `strata_search`, `strata_ask`, `strata_ingest_documents` and `strata_apply_preset`, outbound query rewriting sets it on `strata_ask`, and every other case declares `false`.
 
 With `EMBEDDING_BASE_URL` set (and `EMBEDDING_BACKEND` not `local`), the server also asks that server for its model list once at startup. The request carries `EMBEDDING_API_KEY` (no `Authorization` header when it is empty) and nothing about your documents, and with `STRATA_LOCAL_ONLY=true` it is only sent to a server on this machine.
 
@@ -248,7 +248,7 @@ The product goal, the goals every change is checked against and the order of wor
 
 Bug reports, ideas and pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and please follow the [code of conduct](CODE_OF_CONDUCT.md). Known issues and planned work are in [GitHub issues](https://github.com/boudou/StrataKB/issues), grouped by [milestone](https://github.com/boudou/StrataKB/milestones).
 
-- **Found a bug?** [Open a bug report](https://github.com/boudou/StrataKB/issues/new?template=bug_report.md).
+- **Found a bug?** [Open a bug report](https://github.com/boudou/StrataKB/issues/new?template=bug_report.md) with the output of `uv run stratakb --version`.
 - **Have an idea?** [Suggest a feature](https://github.com/boudou/StrataKB/issues/new?template=feature_request.md).
 - **Security issue?** Report it privately, as described in [SECURITY.md](SECURITY.md).
 
