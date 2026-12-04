@@ -1,8 +1,8 @@
 """Add a folder: turn one folder into one layer and keep it in sync.
 
 plan() decides everything and writes nothing: the root, which layer (create,
-adopt, sync, or a refusal with a reason code), which files go in and why the
-others don't, and what needs confirming. apply() then creates or adopts the
+adopt or sync), which files go in and why the others don't, and what needs
+confirming; or it returns a Refusal with a reason code. apply() then creates or adopts the
 layer, ingests the file list and writes one audit entry, and returns a
 Report holding every key the command prints.
 
@@ -17,7 +17,6 @@ import asyncio
 import dataclasses
 import getpass
 import hashlib
-import math
 import os
 import re
 import sys
@@ -25,10 +24,8 @@ from collections import Counter
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import TYPE_CHECKING, Any, Literal, get_args
 from uuid import UUID, uuid4
-
-import asyncpg
 
 from stratakb.core.audit import write_audit_log
 from stratakb.core.urls import url_host_port
@@ -49,6 +46,7 @@ from stratakb.knowledge.layers import (
     set_description,
     set_root_path,
 )
+from stratakb.knowledge.limits import max_file_size_error
 from stratakb.knowledge.policy import Verdict, evaluate
 from stratakb.knowledge.selection import (
     FileEntry,
@@ -56,6 +54,9 @@ from stratakb.knowledge.selection import (
     _fold_enabled,
     select_files,
 )
+
+if TYPE_CHECKING:
+    import asyncpg
 
 # A run above these asks for confirmation (large_run)
 LARGE_RUN_FILES = 2000
@@ -113,34 +114,28 @@ _NOT_SLUG = re.compile(r"[^a-z0-9]+")
 
 @dataclass
 class Options:
-    """What the caller asked for: the command's flags.
-
-    confirmed holds the needs (as in Plan.needs) a flag already confirmed.
-    """
+    """What the caller asked for: the command's flags that shape the plan."""
 
     name: str | None = None
     description: str | None = None
     max_file_size_mb: float = 50.0
-    confirmed: frozenset[str] = frozenset()
 
 
 @dataclass
 class Plan:
-    """What apply() would do, or why it can't.
+    """What apply() would do: a plan plan() accepted.
 
-    action is None when refusal (reason, hint) is set. description is the
-    description to write: a new layer's (given or derived), or on adopt and
-    sync the --description value, None to keep the current one. selection is
-    set on every plan apply() accepts; only a plan refused before selection
-    lacks it.
+    description is the description to write: a new layer's (given or
+    derived), or on adopt and sync the --description value, None to keep the
+    current one. layer_id is None for a layer the run creates.
     """
 
     root: str
-    layer: str | None = None
-    action: Literal["create", "adopt", "sync"] | None = None
+    layer: str
+    action: Literal["create", "adopt", "sync"]
+    selection: SelectionResult
     display_name: str = ""
     description: str | None = None
-    selection: SelectionResult | None = None
     verdicts: dict[str, Verdict] = field(default_factory=dict)
     entries: list[FileEntry] = field(default_factory=list)
     planned: dict[str, int] = field(default_factory=dict)
@@ -149,7 +144,6 @@ class Plan:
     removals: dict[str, str] = field(default_factory=dict)
     tracked: int = 0
     needs: set[str] = field(default_factory=set)
-    refusal: tuple[str, str] | None = None
     broad_why: str | None = None
     layer_id: UUID | None = None
 
@@ -157,6 +151,35 @@ class Plan:
     def added_or_updated(self) -> int:
         """Files this run adds or updates: the ones it embeds."""
         return self.planned.get("added", 0) + self.planned.get("updated", 0)
+
+
+@dataclass
+class Refusal:
+    """Why plan() refused, with what the refusal report shows.
+
+    layer is None when plan() refused before it chose one, mode when it
+    refused before listing the folder. excluded is set only for
+    nothing_to_add, which the exclusions explain.
+    """
+
+    root: str
+    reason: str
+    hint: str
+    layer: str | None = None
+    mode: str | None = None
+    excluded: list[tuple[str, str]] = field(default_factory=list)
+
+
+class _RefusedError(Exception):
+    """A step of plan() refused; plan() turns it into a Refusal."""
+
+    def __init__(
+        self, reason: str, hint: str, excluded: Collection[tuple[str, str]] = ()
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.hint = hint
+        self.excluded = list(excluded)
 
 
 @dataclass
@@ -407,71 +430,56 @@ def _hash_entries(entries: list[FileEntry]) -> tuple[list[FileEntry], list[str]]
     return hashed, links
 
 
-def max_file_size_error(size_mb: float) -> str | None:
-    """Why size_mb is not a usable --max-file-size, or None when it is."""
-    # float() also accepts inf and nan; neither is a size
-    if math.isfinite(size_mb) and size_mb > 0:
-        return None
-    return "must be a finite number above 0"
-
-
-def _refuse(plan: Plan, reason: str, hint: str) -> None:
-    plan.refusal = (reason, hint)
-    plan.action = None
-
-
-def _removal_reason(path: str, plan: Plan, selection: SelectionResult, root: Path) -> str:
+def _removal_reason(path: str, plan: Plan, root: Path) -> str:
     verdict = plan.verdicts.get(path)
     if verdict is not None and not verdict.ingest and verdict.reason:
         return verdict.reason
-    for excluded, reason in selection.excluded:
+    for excluded, reason in plan.selection.excluded:
         if excluded == path or (excluded.endswith("/") and is_under(path, excluded)):
             return reason
-    if selection.mode == "git" and (root / path).exists():
+    if plan.selection.mode == "git" and (root / path).exists():
         return "ignored_by_gitignore"
     return "deleted"
 
 
-# The steps of plan(): each returns None and refuses by setting result.refusal
-# (through _refuse); plan() stops at the first refusal.
+# The steps of plan(): each refuses by raising _RefusedError, which plan() catches
+# once; a step that returns has accepted.
 
 
-def _check_input(result: Plan, path: Path, options: Options) -> None:
-    """The usage errors; a plan refused here has no selection."""
+def _check_input(path: Path, options: Options) -> None:
+    """The usage errors."""
     if not path.exists():
-        _refuse(result, "path_not_found", f"{path} does not exist.")
-    elif not path.is_dir():
-        _refuse(result, "not_a_folder", f"{path} is a file; give the folder that holds it.")
-    elif options.name is not None and not NAME_PATTERN.match(options.name):
-        _refuse(
-            result,
+        raise _RefusedError("path_not_found", f"{path} does not exist.")
+    if not path.is_dir():
+        raise _RefusedError("not_a_folder", f"{path} is a file; give the folder that holds it.")
+    if options.name is not None and not NAME_PATTERN.match(options.name):
+        raise _RefusedError(
             "usage_error",
             f"Invalid layer name '{options.name}'. Must be 3-100 chars, "
             "lowercase alphanumeric with underscores, starting with a letter.",
         )
     # Here as well as in the command's argument parser: Options can come from
     # any front end, and a parser's check protects only its own command line
-    elif (size_error := max_file_size_error(options.max_file_size_mb)) is not None:
-        _refuse(result, "usage_error", f"--max-file-size {size_error}.")
+    if (size_error := max_file_size_error(options.max_file_size_mb)) is not None:
+        raise _RefusedError("usage_error", f"--max-file-size {size_error}.")
 
 
-async def _select(result: Plan, max_bytes: int) -> None:
-    """Select the files and judge each by policy; refuse when the folder can't be listed."""
-    root = result.root
+async def _select(root: str) -> SelectionResult:
+    """Select the files; refuse when the folder can't be listed."""
     try:
-        selection = await asyncio.to_thread(select_files, Path(root))
+        return await asyncio.to_thread(select_files, Path(root))
     except NotADirectoryError:
-        _refuse(result, "not_a_folder", f"{root} is not a folder.")
-        return
+        raise _RefusedError("not_a_folder", f"{root} is not a folder.") from None
     except PermissionError:
-        _refuse(result, "path_unreadable", f"{root} can't be listed (permission denied).")
-        return
-    result.selection = selection
-    result.verdicts = {e.relative_path: evaluate(e, max_bytes) for e in selection.entries}
+        raise _RefusedError(
+            "path_unreadable", f"{root} can't be listed (permission denied)."
+        ) from None
 
 
-async def _resolve_layer(database_url: str, result: Plan, options: Options) -> None:
-    """Set the layer and the action, or refuse. The first matching row wins.
+async def _resolve_layer(
+    database_url: str, root: str, name: str, options: Options
+) -> tuple[str, Literal["create", "adopt", "sync"], UUID | None]:
+    """The layer, the action and the layer's id, or refuse. The first matching row wins.
 
     1. A layer holds this root: sync it (root_taken when --name names another).
     2. A layer's root is above or below this one: overlapping_root.
@@ -479,64 +487,47 @@ async def _resolve_layer(database_url: str, result: Plan, options: Options) -> N
        without a root holding only files from this folder: adopt. Any other:
        name_taken.
     """
-    root = result.root
-    name = options.name or slugify(Path(root).name, root)
-    result.layer = name
-
     same = await find_layer_by_root(database_url, root)
     if same is not None:
         if options.name is None or options.name == same["name"]:
-            result.layer = same["name"]
-            result.layer_id = same["id"]
-            result.action = "sync"
-        else:
-            _refuse(
-                result,
-                "root_taken",
-                f"The layer '{same['name']}' already holds {root}. "
-                f"Run without --name, or with --name {same['name']}.",
-            )
-        return
+            return same["name"], "sync", same["id"]
+        raise _RefusedError(
+            "root_taken",
+            f"The layer '{same['name']}' already holds {root}. "
+            f"Run without --name, or with --name {same['name']}.",
+        )
 
     # Folded at run time: where the filesystem ignores case, so does the overlap
     overlapping = await find_overlapping_roots(database_url, root, fold=_fold_enabled())
     if overlapping:
         other = overlapping[0]
-        _refuse(
-            result,
+        raise _RefusedError(
             "overlapping_root",
             f"The layer '{other['name']}' holds {other['root_path']}, which overlaps {root}.",
         )
-        return
 
     try:
         existing = await get_layer(database_url, name=name)
     except LayerNotFoundError:
-        result.action = "create"
-        return
+        return name, "create", None
     if (existing.get("origin") or "").startswith("preset:"):
-        _refuse(
-            result,
+        raise _RefusedError(
             "preset_layer",
             f"The layer '{name}' comes from a preset; "
             "pass --name to add the folder as another layer.",
         )
-    elif existing["root_path"] is None and await layer_holds_folder(database_url, name, root):
-        result.layer_id = existing["id"]
-        result.action = "adopt"
-    else:
-        _refuse(
-            result,
-            "name_taken",
-            f"A layer named '{name}' already exists with other content. "
-            "Pass --name with another name, or delete that layer.",
-        )
+    if existing["root_path"] is None and await layer_holds_folder(database_url, name, root):
+        return name, "adopt", existing["id"]
+    raise _RefusedError(
+        "name_taken",
+        f"A layer named '{name}' already exists with other content. "
+        "Pass --name with another name, or delete that layer.",
+    )
 
 
 async def _compare_with_tracked(result: Plan, tracked: dict[str, asyncpg.Record]) -> None:
     """Hash the files policy lets in and count what the run adds, updates and removes."""
     selection = result.selection
-    assert selection is not None  # _select set it, or plan() stopped
     candidates = [e for e in selection.entries if result.verdicts[e.relative_path].ingest]
     result.tracked = len(tracked)
     # Only files that passed policy are ever opened
@@ -560,7 +551,7 @@ async def _compare_with_tracked(result: Plan, tracked: dict[str, asyncpg.Record]
     ingest_set = {e.relative_path for e in entries}
     root_path = Path(result.root)
     result.removals = {
-        rel: _removal_reason(rel, result, selection, root_path)
+        rel: _removal_reason(rel, result, root_path)
         for rel in sorted(tracked) if rel not in ingest_set
     }
     removed = len(result.removals)
@@ -577,11 +568,11 @@ async def _compare_with_tracked(result: Plan, tracked: dict[str, asyncpg.Record]
         result.needs.add("large_run")
 
 
-def _nothing_to_add_hint(root: str, selection: SelectionResult | None) -> str:
+def _nothing_to_add_hint(root: str, selection: SelectionResult) -> str:
     """Why a new layer gets no file: git's ignore rules when they hide them all."""
     ignored = 0
     git_root = None
-    if selection is not None and selection.mode == "git":
+    if selection.mode == "git":
         ignored = sum(1 for _, reason in selection.excluded if reason == "ignored_by_gitignore")
         git_root = selection.git_root
     if ignored == 0:
@@ -599,8 +590,12 @@ def _finish(result: Plan, options: Options) -> None:
     """Refuse a new layer without files; set the display name and description."""
     root = result.root
     if result.action == "create" and not result.entries:
-        _refuse(result, "nothing_to_add", _nothing_to_add_hint(root, result.selection))
-        return
+        # The only refusal the exclusions explain
+        raise _RefusedError(
+            "nothing_to_add",
+            _nothing_to_add_hint(root, result.selection),
+            result.selection.excluded,
+        )
     if result.action == "create":
         result.display_name = Path(root).name[:_DISPLAY_NAME_MAX] or slugify("", root)
         result.description = (
@@ -612,41 +607,53 @@ def _finish(result: Plan, options: Options) -> None:
         result.description = options.description
 
 
-async def plan(database_url: str, path: str | os.PathLike, options: Options) -> Plan:
-    """Decide what adding the folder at path would do. Writes nothing."""
+async def plan(database_url: str, path: str | os.PathLike, options: Options) -> Plan | Refusal:
+    """Decide what adding the folder at path would do, or refuse. Writes nothing."""
     p = Path(path).expanduser()
-    result = Plan(root=(p.resolve() if p.is_dir() else p.absolute()).as_posix())
+    root = (p.resolve() if p.is_dir() else p.absolute()).as_posix()
+    layer: str | None = None
+    selection: SelectionResult | None = None
+    try:
+        _check_input(p, options)
+        broad_why = broad_reason(root)
+        selection = await _select(root)
+        max_bytes = int(options.max_file_size_mb * 1_000_000)
+        verdicts = {e.relative_path: evaluate(e, max_bytes) for e in selection.entries}
 
-    _check_input(result, p, options)
-    if result.refusal is not None:
-        return result
+        layer = options.name or slugify(Path(root).name, root)
+        layer, action, layer_id = await _resolve_layer(database_url, root, layer, options)
+        result = Plan(
+            root=root,
+            layer=layer,
+            action=action,
+            selection=selection,
+            verdicts=verdicts,
+            broad_why=broad_why,
+            layer_id=layer_id,
+        )
+        if broad_why is not None:
+            result.needs.add("broad_path")
 
-    result.broad_why = broad_reason(result.root)
-    if result.broad_why is not None:
-        result.needs.add("broad_path")
-
-    await _select(result, int(options.max_file_size_mb * 1_000_000))
-    if result.refusal is not None:
-        return result
-
-    await _resolve_layer(database_url, result, options)
-    if result.refusal is not None:
-        return result
-
-    tracked = (
-        await tracked_files(database_url, result.layer_id, result.root)
-        if result.layer_id is not None
-        else {}
-    )
-    await _compare_with_tracked(result, tracked)
-    _finish(result, options)
+        tracked = (
+            await tracked_files(database_url, layer_id, root) if layer_id is not None else {}
+        )
+        await _compare_with_tracked(result, tracked)
+        _finish(result, options)
+    except _RefusedError as refusal:
+        return Refusal(
+            root=root,
+            reason=refusal.reason,
+            hint=refusal.hint,
+            layer=layer,
+            mode=selection.mode if selection is not None else None,
+            excluded=refusal.excluded,
+        )
     return result
 
 
 async def _write_layer(database_url: str, plan: Plan, owner: str) -> None:
     """Create the layer, or adopt the folder into it; write a new description."""
     layer = plan.layer
-    assert layer is not None  # apply() refused a plan without one
     if plan.action == "create":
         await create_layer(
             database_url,
@@ -664,20 +671,29 @@ async def _write_layer(database_url: str, plan: Plan, owner: str) -> None:
         await set_description(database_url, layer, plan.description)
 
 
+@dataclass
+class _FileRow:
+    """One file of the report, before it becomes a dict keyed by path."""
+
+    outcome: str
+    reason: str | None
+    count: int | None = None
+
+
 def _file_rows(plan: Plan, result: IngestionResult) -> list[dict]:
     """One row per path: ingestion outcomes, then untracked policy skips."""
-    rows: dict[str, tuple[str, str | None, int | None]] = {}
+    rows: dict[str, _FileRow] = {}
     for outcome in result.files:
         reason = outcome.reason
         if outcome.outcome == "removed" and reason == "not_selected":
             reason = plan.removals.get(outcome.relative_path, reason)
-        rows[outcome.relative_path] = (outcome.outcome, reason, outcome.count)
+        rows[outcome.relative_path] = _FileRow(outcome.outcome, reason, outcome.count)
     for rel, verdict in plan.verdicts.items():
         if not verdict.ingest and rel not in rows:
-            rows[rel] = ("skipped", verdict.reason, None)
+            rows[rel] = _FileRow("skipped", verdict.reason)
     return [
-        {"path": rel, "outcome": outcome, "reason": reason, "count": count}
-        for rel, (outcome, reason, count) in sorted(rows.items())
+        {"path": rel, "outcome": row.outcome, "reason": row.reason, "count": row.count}
+        for rel, row in sorted(rows.items())
     ]
 
 
@@ -708,18 +724,13 @@ async def apply(
 ) -> Report:
     """Carry out a plan: create or adopt the layer, ingest, audit, report.
 
-    Raises ValueError for a refused plan or an unconfirmed need, and
+    Raises ValueError for a Refusal or an unconfirmed need, and
     LayerValidationError for an owner longer than its column, before any write.
     LayerExistsError and RootTakenError propagate when another process won
     the name or the folder after plan(); LayerError when the layer is gone.
     """
-    if (
-        plan.refusal is not None
-        or plan.action is None
-        or plan.layer is None
-        or plan.selection is None
-    ):
-        raise ValueError(f"The plan was refused: {plan.refusal}")
+    if isinstance(plan, Refusal):
+        raise ValueError(f"The plan was refused: {plan.reason}")
     missing = plan.needs - set(confirmed)
     if missing:
         raise ValueError(f"Not confirmed: {', '.join(sorted(missing))}")

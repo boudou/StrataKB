@@ -34,7 +34,7 @@ from stratakb.core.urls import url_host_port
 
 if TYPE_CHECKING:
     from stratakb.core.local_db import DownOutcome, UpState
-    from stratakb.knowledge.add_folder import Options, Plan, Report
+    from stratakb.knowledge.add_folder import Plan, Report
 
 logger = structlog.get_logger()
 
@@ -82,7 +82,7 @@ def _large_run_text(plan: Plan) -> str:
 class _Need(NamedTuple):
     """A confirmation need of add_folder.plan: how the command confirms it."""
 
-    name: str  # as in Plan.needs and Options.confirmed
+    name: str  # as in Plan.needs; its flag appends it to args.confirmed
     flag: str  # the command-line flag that confirms it
     help: str
     text: Callable[[Plan], str]  # what needs confirming, in one sentence
@@ -179,7 +179,8 @@ def _size_mb(text: str) -> float:
         size = float(text)
     except ValueError:
         raise argparse.ArgumentTypeError(f"not a number: {text}") from None
-    from stratakb.knowledge.add_folder import max_file_size_error
+    # Not from add_folder, which this parse should not import
+    from stratakb.knowledge.limits import max_file_size_error
 
     # Here as well as in add_folder.plan(): a bad value is a usage error of the
     # command line, reported before the command needs a database
@@ -507,7 +508,6 @@ async def _add(args: argparse.Namespace, settings: Any, root: str) -> Report:
         name=args.name,
         description=args.description,
         max_file_size_mb=args.max_file_size,
-        confirmed=frozenset(args.confirmed or ()),
     )
     progress = _Progress() if _isatty(sys.stderr) else None
     try:
@@ -519,18 +519,10 @@ async def _add(args: argparse.Namespace, settings: Any, root: str) -> Report:
         plan = await add_folder.plan(url, args.path, options)
         root = plan.root
         layer = plan.layer
-        if plan.refusal is not None:
-            reason, hint = plan.refusal
-            mode = plan.selection.mode if plan.selection is not None else None
-            # Only nothing_to_add explains itself through the exclusions
-            excluded = (
-                plan.selection.excluded
-                if reason == "nothing_to_add" and plan.selection is not None
-                else ()
-            )
-            return refuse(reason, hint, mode=mode, excluded=excluded)
+        if isinstance(plan, add_folder.Refusal):
+            return refuse(plan.reason, plan.hint, mode=plan.mode, excluded=plan.excluded)
 
-        confirmed, refusal = _confirmations(plan, options)
+        confirmed, refusal = _confirmations(plan, frozenset(args.confirmed or ()))
         if refusal is not None:
             return refuse(*refusal)
 
@@ -560,16 +552,19 @@ async def _add(args: argparse.Namespace, settings: Any, root: str) -> Report:
         await close_pool()
 
 
-def _confirmations(plan: Plan, options: Options) -> tuple[set[str], tuple[str, str] | None]:
+def _confirmations(
+    plan: Plan, flagged: Collection[str]
+) -> tuple[set[str], tuple[str, str] | None]:
     """Confirm each need: by its flag, else by a prompt at a terminal, else refuse.
 
-    Returns the confirmed needs and, when one is not confirmed, the refusal.
+    flagged holds the needs a flag already confirmed. Returns the confirmed
+    needs and, when one is not confirmed, the refusal.
     """
     confirmed: set[str] = set()
     for need in _NEEDS:
         if need.name not in plan.needs:
             continue
-        if need.name in options.confirmed:
+        if need.name in flagged:
             confirmed.add(need.name)
             continue
         if not _stdin_is_tty():

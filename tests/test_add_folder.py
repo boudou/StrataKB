@@ -21,6 +21,8 @@ from stratakb.knowledge import add_folder
 from stratakb.knowledge.add_folder import (
     REPORT_KEYS,
     Options,
+    Plan,
+    Refusal,
     broad_reason,
     derive_description,
     is_broad,
@@ -210,7 +212,7 @@ def test_refused_report_shape():
 async def _run(db_url, root, options, *, settings=None, confirmed=frozenset()):
     """plan() then apply() with mocked embeddings."""
     p = await add_folder.plan(db_url, root, options)
-    assert p.refusal is None, p.refusal
+    assert isinstance(p, Plan), p
     with patch("stratakb.knowledge.ingestion.embed_texts", new_callable=AsyncMock) as mock:
         mock.side_effect = fake_embed
         report = await add_folder.apply(
@@ -429,8 +431,10 @@ async def test_name_taken(folder_db_url, tmp_path, cleanup):
     before = await _snapshot(folder_db_url, root.resolve().as_posix(), name)
     assert before.layer is not None and before.layer["root_path"] is None
     p = await add_folder.plan(folder_db_url, root, Options(name=name))
-    assert p.refusal is not None and p.refusal[0] == "name_taken"
-    assert p.layer == name and p.action is None
+    assert isinstance(p, Refusal) and p.reason == "name_taken"
+    assert p.layer == name
+    # Only nothing_to_add carries the exclusions
+    assert p.excluded == []
     await _assert_nothing_written(folder_db_url, p, name, before=before)
 
 
@@ -444,8 +448,8 @@ async def test_root_taken(folder_db_url, tmp_path, cleanup):
     assert before.layer is None and len(before.audit_rows) == 1
 
     p = await add_folder.plan(folder_db_url, root, Options(name=other))
-    assert p.refusal is not None and p.refusal[0] == "root_taken"
-    assert name in p.refusal[1]
+    assert isinstance(p, Refusal) and p.reason == "root_taken"
+    assert name in p.hint
     await _assert_nothing_written(folder_db_url, p, other, before=before)
 
 
@@ -459,7 +463,7 @@ async def test_overlapping_root(folder_db_url, tmp_path, cleanup):
     for path in (tmp_path, root / "guide"):
         other = unique_layer_name()
         p = await add_folder.plan(folder_db_url, path, Options(name=other))
-        assert p.refusal is not None and p.refusal[0] == "overlapping_root", path
+        assert isinstance(p, Refusal) and p.reason == "overlapping_root", path
         await _assert_nothing_written(folder_db_url, p, other)
 
 
@@ -476,8 +480,8 @@ async def test_overlapping_root_case_only(folder_db_url, tmp_path, cleanup, monk
 
     other = unique_layer_name()
     p = await add_folder.plan(folder_db_url, root, Options(name=other))
-    assert p.refusal is not None and p.refusal[0] == "overlapping_root"
-    assert stored in p.refusal[1]
+    assert isinstance(p, Refusal) and p.reason == "overlapping_root"
+    assert stored in p.hint
     await _assert_nothing_written(folder_db_url, p, other)
 
 
@@ -492,7 +496,7 @@ async def test_preset_layer(folder_db_url, tmp_path, cleanup):
     assert before.layer is not None and before.audit_rows == []
 
     p = await add_folder.plan(folder_db_url, root, Options(name=name))
-    assert p.refusal is not None and p.refusal[0] == "preset_layer"
+    assert isinstance(p, Refusal) and p.reason == "preset_layer"
     await _assert_nothing_written(folder_db_url, p, name, before=before)
 
 
@@ -502,8 +506,8 @@ async def test_nothing_to_add(folder_db_url, tmp_path):
     write_file(root / "b.py", "y = 2\n")
     name = unique_layer_name()
     p = await add_folder.plan(folder_db_url, root, Options(name=name))
-    assert p.refusal is not None and p.refusal[0] == "nothing_to_add"
-    assert p.refusal[1] == (
+    assert isinstance(p, Refusal) and p.reason == "nothing_to_add"
+    assert p.hint == (
         f"No file in {p.root} can be added: every file is excluded or skipped."
     )
     await _assert_nothing_written(folder_db_url, p, name)
@@ -528,11 +532,17 @@ async def test_nothing_to_add_names_the_git_ignore_rules(folder_db_url, tmp_path
 
     p = await add_folder.plan(folder_db_url, repo / "docs", Options(name=name))
 
-    assert p.refusal is not None and p.refusal[0] == "nothing_to_add"
-    hint = p.refusal[1]
+    assert isinstance(p, Refusal) and p.reason == "nothing_to_add"
+    hint = p.hint
     assert "git ignores 2 files here" in hint
-    assert p.selection is not None and p.selection.git_root is not None
-    assert f"of the repository at {p.selection.git_root}" in hint
+    assert p.mode == "git"
+    # The exclusions explain nothing_to_add, so the refusal carries them
+    assert sorted(reason for _, reason in p.excluded) == ["ignored_by_gitignore"] * 2
+    top = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    assert f"of the repository at {top}" in hint
     assert "git check-ignore -v" in hint
     assert "git add -f" in hint
     await _assert_nothing_written(folder_db_url, p, name)
@@ -548,8 +558,8 @@ async def test_nothing_to_add_empty_git_folder_keeps_the_generic_hint(folder_db_
 
     p = await add_folder.plan(folder_db_url, repo / "empty", Options(name=name))
 
-    assert p.selection is not None and p.selection.mode == "git"
-    assert p.refusal == (
+    assert isinstance(p, Refusal) and p.mode == "git"
+    assert (p.reason, p.hint) == (
         "nothing_to_add",
         f"No file in {p.root} can be added: every file is excluded or skipped.",
     )
@@ -559,16 +569,16 @@ async def test_nothing_to_add_empty_git_folder_keeps_the_generic_hint(folder_db_
 async def test_usage_and_path_refusals(folder_db_url, tmp_path):
     root = docs_folder(tmp_path)
     p = await add_folder.plan(folder_db_url, root, Options(name="Bad-Name"))
-    assert p.refusal is not None and p.refusal[0] == "usage_error"
+    assert isinstance(p, Refusal) and p.reason == "usage_error"
     assert p.layer is None
     await _assert_nothing_written(folder_db_url, p, None)
 
     p = await add_folder.plan(folder_db_url, tmp_path / "missing", Options())
-    assert p.refusal is not None and p.refusal[0] == "path_not_found"
+    assert isinstance(p, Refusal) and p.reason == "path_not_found"
     await _assert_nothing_written(folder_db_url, p, None)
 
     p = await add_folder.plan(folder_db_url, root / "notes.md", Options())
-    assert p.refusal is not None and p.refusal[0] == "not_a_folder"
+    assert isinstance(p, Refusal) and p.reason == "not_a_folder"
     await _assert_nothing_written(folder_db_url, p, None)
 
 
@@ -578,8 +588,8 @@ async def test_max_file_size_must_be_finite_and_positive(folder_db_url, tmp_path
     p = await add_folder.plan(
         folder_db_url, docs_folder(tmp_path), Options(name=name, max_file_size_mb=size)
     )
-    assert p.refusal is not None and p.refusal[0] == "usage_error"
-    assert "--max-file-size" in p.refusal[1]
+    assert isinstance(p, Refusal) and p.reason == "usage_error"
+    assert "--max-file-size" in p.hint
     await _assert_nothing_written(folder_db_url, p, name)
 
 

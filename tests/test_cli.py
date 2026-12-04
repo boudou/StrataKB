@@ -10,6 +10,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
+import sys
 import typing
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,7 +24,7 @@ from stratakb.config import Settings, user_config_file
 from stratakb.core import local_db
 from stratakb.core.migrations import MigrationError
 from stratakb.knowledge import add_folder
-from stratakb.knowledge.add_folder import REPORT_KEYS, Plan, Report
+from stratakb.knowledge.add_folder import REPORT_KEYS, Plan, Refusal, Report
 from stratakb.knowledge.layers import LayerExistsError, LayerValidationError, RootTakenError
 from stratakb.knowledge.selection import SelectionResult
 from tests.helpers import ROOT, add_report
@@ -46,6 +48,7 @@ def _plan(needs: set[str] | None = None, **overrides) -> Plan:
         "root": ROOT,
         "layer": "docs",
         "action": "create",
+        "selection": SelectionResult(),
         "planned": {"added": 3, "updated": 0, "unchanged": 0, "removed": 0},
         "work_files": 3,
         "work_bytes": 2_500_000,
@@ -81,7 +84,7 @@ def cli_env(monkeypatch, tmp_path):
     structlog.configure(**saved_logging)
 
 
-def _patch_service(plan: Plan, report: Report | None = None, apply_error=None):
+def _patch_service(plan: Plan | Refusal, report: Report | None = None, apply_error=None):
     """Patch plan() and apply(); returns the context manager pair."""
     apply_mock = AsyncMock(return_value=report or add_report(), side_effect=apply_error)
     return (
@@ -90,7 +93,7 @@ def _patch_service(plan: Plan, report: Report | None = None, apply_error=None):
     )
 
 
-def _run(argv, plan: Plan | None = None, report=None, apply_error=None):
+def _run(argv, plan: Plan | Refusal | None = None, report=None, apply_error=None):
     plan_patch, apply_patch = _patch_service(plan or _plan(), report, apply_error)
     with plan_patch as plan_mock, apply_patch as apply_mock:
         code = cli.main(argv)
@@ -153,6 +156,21 @@ def test_max_file_size_zero_is_refused_once(capsys):
     )
 
 
+def test_max_file_size_parse_does_not_import_add_folder():
+    """A fresh process: the check behind --max-file-size stays off the slow imports."""
+    code = (
+        "import sys\n"
+        "from stratakb import cli\n"
+        "args = cli._parser().parse_args(['add', 'docs', '--max-file-size', '2.5'])\n"
+        "assert args.max_file_size == 2.5\n"
+        "assert 'stratakb.knowledge.add_folder' not in sys.modules\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+
+
 def test_usage_error_with_json_prints_a_refusal(capsys):
     assert cli.main(["add", "--json"]) == 2
     data = json.loads(capsys.readouterr().out)
@@ -170,7 +188,6 @@ def test_add_passes_the_flags_to_the_service():
     assert options.name == "my_docs"
     assert options.description == "D"
     assert options.max_file_size_mb == 2.5
-    assert options.confirmed == frozenset()
 
 
 # ── Exit codes ───────────────────────────────────────────
@@ -192,7 +209,9 @@ def test_exit_1_when_a_file_failed():
 
 
 def test_exit_2_on_a_plan_refusal(capsys):
-    plan = _plan(action=None, refusal=("name_taken", "A layer named 'docs' already exists."))
+    plan = Refusal(
+        root=ROOT, reason="name_taken", hint="A layer named 'docs' already exists.", layer="docs"
+    )
     code, _, apply_mock = _run(["add", ROOT, "--json"], plan=plan)
     assert code == 2
     apply_mock.assert_not_called()
@@ -209,10 +228,9 @@ _IGNORED = [("a.rst", "ignored_by_gitignore"), ("sub/b.rst", "ignored_by_gitigno
 
 def test_nothing_to_add_refusal_json_carries_the_exclusions(capsys):
     hint = "No file in /docs can be added: git ignores 2 files here, by the ignore rules."
-    plan = _plan(
-        action=None,
-        refusal=("nothing_to_add", hint),
-        selection=SelectionResult(mode="git", excluded=list(_IGNORED), git_root="/repo"),
+    plan = Refusal(
+        root=ROOT, reason="nothing_to_add", hint=hint, layer="docs", mode="git",
+        excluded=list(_IGNORED),
     )
     code, _, apply_mock = _run(["add", ROOT, "--json"], plan=plan)
     assert code == 2
@@ -230,15 +248,15 @@ def test_nothing_to_add_refusal_json_carries_the_exclusions(capsys):
 
 
 def test_other_refusals_keep_empty_exclusions(capsys):
-    plan = _plan(
-        action=None,
-        refusal=("name_taken", "A layer named 'docs' already exists."),
-        selection=SelectionResult(mode="git", excluded=list(_IGNORED)),
+    plan = Refusal(
+        root=ROOT, reason="name_taken", hint="A layer named 'docs' already exists.",
+        layer="docs", mode="git",
     )
     code, _, _ = _run(["add", ROOT, "--json"], plan=plan)
     assert code == 2
     data = json.loads(capsys.readouterr().out)
     assert data["reason"] == "name_taken"
+    assert data["mode"] == "git"
     assert data["excluded_by_reason"] == {}
     assert data["excluded"] == []
 
