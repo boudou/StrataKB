@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -11,10 +10,8 @@ from unittest.mock import patch
 
 import pytest
 
-from stratakb.knowledge.selection import select_files
-
-needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
-
+from stratakb.knowledge.selection import add_git_ignored, select_files
+from tests.helpers import needs_git, run_git
 
 pytestmark = pytest.mark.usefixtures("isolated_git")
 
@@ -23,10 +20,6 @@ def _write(path: Path, text: str = "# doc\n") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
-
-
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
 
 
 def _symlink(target: Path, link: Path) -> None:
@@ -48,7 +41,7 @@ def _excluded_paths(result) -> set[str]:
 def test_git_mode_selection(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
-    _git(root, "init", "-q")
+    run_git(root, "init", "-q")
     _write(root / "tracked.md")
     _write(root / "untracked.md")
     _write(root / "ignored.md")
@@ -57,11 +50,11 @@ def test_git_mode_selection(tmp_path):
     _write(root / "private" / "p.md")
     _write(root / "build" / "x.md")
     (root / "sub").mkdir()
-    _git(root, "init", "-q", "nested")
+    run_git(root, "init", "-q", "nested")
     _write(root / "nested" / "n.md")
-    _git(root, "add", "tracked.md", ".gitignore")
-    _git(root, "add", "-f", "build/x.md")
-    _git(
+    run_git(root, "add", "tracked.md", ".gitignore")
+    run_git(root, "add", "-f", "build/x.md")
+    run_git(
         root, "update-index", "--add", "--cacheinfo",
         "160000,1234567890123456789012345678901234567890,sub",
     )
@@ -88,7 +81,7 @@ def test_git_mode_selection(tmp_path):
 def test_git_mode_fully_ignored_folder_lists_the_ignored_files(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    run_git(repo, "init", "-q")
     _write(repo / ".gitignore", "docs/\n")
     _write(repo / "docs" / "a.rst")
     _write(repo / "docs" / "sub" / "b.rst")
@@ -97,19 +90,24 @@ def test_git_mode_fully_ignored_folder_lists_the_ignored_files(tmp_path):
 
     assert result.mode == "git"
     assert result.entries == []
+    assert result.excluded == []
+    assert result.git_root is not None
+    assert Path(result.git_root).samefile(repo)
+
+    candidates = add_git_ignored(repo / "docs", result)
+
+    assert [e.relative_path for e in candidates] == ["a.rst", "sub/b.rst"]
     assert result.excluded == [
         ("a.rst", "ignored_by_gitignore"),
         ("sub/b.rst", "ignored_by_gitignore"),
     ]
-    assert result.git_root is not None
-    assert Path(result.git_root).samefile(repo)
 
 
 @needs_git
 def test_git_mode_empty_folder_lists_nothing_ignored(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    run_git(repo, "init", "-q")
     _write(repo / ".gitignore", "*.log\n")
     (repo / "empty").mkdir()
 
@@ -117,14 +115,73 @@ def test_git_mode_empty_folder_lists_nothing_ignored(tmp_path):
 
     assert result.mode == "git"
     assert result.entries == []
+    assert add_git_ignored(repo / "empty", result) == []
     assert result.excluded == []
+
+
+@needs_git
+def test_add_git_ignored_folds_into_an_excluded_folder(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    _write(repo / ".gitignore", "*.log\n")
+    _write(repo / ".github" / "a.md")
+    _write(repo / ".github" / "x.log")
+    run_git(repo, "add", ".github/a.md")
+
+    result = select_files(repo)
+
+    assert result.entries == []
+    assert result.excluded == [(".github/", "builtin_skip"), (".gitignore", "builtin_skip")]
+    assert add_git_ignored(repo, result) == []
+    # The ignored file is folded into the folder already reported
+    assert result.excluded == [(".github/", "builtin_skip"), (".gitignore", "builtin_skip")]
+
+
+@needs_git
+def test_add_git_ignored_reports_a_rule_excluded_folder_once(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    _write(repo / ".gitignore", "node_modules/\n")
+    _write(repo / "node_modules" / "pkg" / "README.md")
+    _write(repo / "node_modules" / "other" / "index.md")
+
+    result = select_files(repo)
+
+    assert result.entries == []
+    assert add_git_ignored(repo, result) == []
+    assert result.excluded == [(".gitignore", "builtin_skip"), ("node_modules/", "builtin_skip")]
+
+
+@needs_git
+def test_git_root_in_git_and_walk_mode(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    _write(repo / ".gitignore", "*.log\n")
+    _write(repo / "docs" / "a.md")
+    _write(repo / "docs" / "x.log")
+
+    result = select_files(repo / "docs")
+
+    assert result.mode == "git"
+    assert [e.relative_path for e in result.entries] == ["a.md"]
+    assert result.git_root is not None
+    assert Path(result.git_root).samefile(repo)
+    # select_files alone lists no ignored file
+    assert result.excluded == []
+
+    walked = select_files(_write(tmp_path / "plain" / "a.md").parent)
+    assert walked.mode == "walk"
+    assert walked.git_root is None
 
 
 @needs_git
 def test_git_mode_symlink(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
-    _git(root, "init", "-q")
+    run_git(root, "init", "-q")
     target = _write(root / "real.md")
     _symlink(target, root / "link.md")
 
@@ -140,10 +197,10 @@ def test_git_mode_ignores_fsmonitor_hook(tmp_path):
     """A folder's own .git/config must not make selection run a command."""
     root = tmp_path / "repo"
     root.mkdir()
-    _git(root, "init", "-q")
+    run_git(root, "init", "-q")
     _write(root / "doc.md")
-    _git(root, "add", "doc.md")
-    _git(root, "config", "core.fsmonitor", "echo PWNED > marker.txt; false")
+    run_git(root, "add", "doc.md")
+    run_git(root, "config", "core.fsmonitor", "echo PWNED > marker.txt; false")
 
     result = select_files(root)
 
@@ -247,7 +304,7 @@ def test_strataignore_negation_reincludes_dot_folder(tmp_path):
 def test_strataignore_negation_in_git_mode(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
-    _git(root, "init", "-q")
+    run_git(root, "init", "-q")
     _write(root / ".github" / "workflows" / "ci.yml", "on: push\n")
     _write(root / ".strataignore", "!.github/\n")
 
@@ -276,6 +333,22 @@ def test_case_folding_by_platform(tmp_path, monkeypatch, platform, folds):
     else:
         assert "Node_Modules/x.md" in _paths(result)
         assert "docs/d.md" in _paths(result)
+
+
+def test_git_mode_two_spellings_of_one_folder_report_it_once(tmp_path, monkeypatch):
+    # git can list one folder under two spellings on a case-insensitive file system
+    from stratakb.knowledge.selection import SelectionResult, _select_git
+
+    _write(tmp_path / "vendor" / "a.md")
+    _write(tmp_path / "vendor" / "b.md")
+    result = SelectionResult(mode="git")
+
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "win32")
+        _select_git(tmp_path, ["Vendor/a.md", "vendor/b.md"], result)
+
+    assert result.entries == []
+    assert result.excluded == [("Vendor/", "builtin_skip")]
 
 
 def test_git_fallback_note(tmp_path):

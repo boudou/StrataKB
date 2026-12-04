@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import shutil
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -35,6 +34,8 @@ from tests.helpers import (
     folder_settings,
     ingest,
     locked_read_bytes,
+    needs_git,
+    run_git,
     unique_layer_name,
     write_file,
 )
@@ -513,18 +514,11 @@ async def test_nothing_to_add(folder_db_url, tmp_path):
     await _assert_nothing_written(folder_db_url, p, name)
 
 
-def _git(root: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
-
-
-_needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
-
-
-@_needs_git
+@needs_git
 async def test_nothing_to_add_names_the_git_ignore_rules(folder_db_url, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    run_git(repo, "init", "-q")
     write_file(repo / ".gitignore", "docs/\n")
     write_file(repo / "docs" / "a.rst", "Title\n=====\n\nText.\n")
     write_file(repo / "docs" / "sub" / "b.rst", "Other\n=====\n\nText.\n")
@@ -548,11 +542,11 @@ async def test_nothing_to_add_names_the_git_ignore_rules(folder_db_url, tmp_path
     await _assert_nothing_written(folder_db_url, p, name)
 
 
-@_needs_git
+@needs_git
 async def test_nothing_to_add_empty_git_folder_keeps_the_generic_hint(folder_db_url, tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init", "-q")
+    run_git(repo, "init", "-q")
     (repo / "empty").mkdir()
     name = unique_layer_name()
 
@@ -563,6 +557,51 @@ async def test_nothing_to_add_empty_git_folder_keeps_the_generic_hint(folder_db_
         "nothing_to_add",
         f"No file in {p.root} can be added: every file is excluded or skipped.",
     )
+    await _assert_nothing_written(folder_db_url, p, name)
+
+
+@needs_git
+async def test_nothing_to_add_does_not_blame_git_for_a_skip_folder(folder_db_url, tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    write_file(repo / ".gitignore", "*.log\n")
+    write_file(repo / ".github" / "a.md")
+    write_file(repo / "x.log", "log line\n")
+    run_git(repo, "add", ".github/a.md")
+    name = unique_layer_name()
+
+    p = await add_folder.plan(folder_db_url, repo, Options(name=name))
+
+    # Un-ignoring x.log would add nothing: .log is not a supported format
+    assert isinstance(p, Refusal) and p.reason == "nothing_to_add"
+    assert p.hint == f"No file in {p.root} can be added: every file is excluded or skipped."
+    assert ("x.log", "ignored_by_gitignore") in p.excluded
+    await _assert_nothing_written(folder_db_url, p, name)
+
+
+@needs_git
+async def test_nothing_to_add_names_git_when_policy_skips_the_kept_files(
+    folder_db_url, tmp_path
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    run_git(repo, "init", "-q")
+    write_file(repo / ".gitignore", "*.rst\n")
+    (repo / "img.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    write_file(repo / "a.rst", "Title\n=====\n\nText.\n")
+    write_file(repo / "sub" / "b.rst", "Other\n=====\n\nText.\n")
+    run_git(repo, "add", "img.png")
+    name = unique_layer_name()
+
+    p = await add_folder.plan(folder_db_url, repo, Options(name=name))
+
+    assert isinstance(p, Refusal) and p.reason == "nothing_to_add"
+    assert "git ignores 2 files here" in p.hint
+    assert "of the repository at" in p.hint
+    assert sorted(rel for rel, reason in p.excluded if reason == "ignored_by_gitignore") == [
+        "a.rst", "sub/b.rst",
+    ]
     await _assert_nothing_written(folder_db_url, p, name)
 
 
