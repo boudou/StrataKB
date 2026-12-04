@@ -18,6 +18,8 @@ from typing import Callable
 
 import structlog
 
+from stratakb.core.terminal_text import visible
+
 
 # Patterns for sensitive data that may appear in log values
 _ACCOUNT_PATTERN = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{4}\d{7}([A-Z0-9]?){0,16}\b")  # IBAN
@@ -77,6 +79,21 @@ def sensitive_data_filter(
     return event_dict
 
 
+def terminal_safe_values(
+    logger: object, method_name: str, event_dict: dict
+) -> dict:
+    """Structlog processor that escapes unprintable characters in string values.
+
+    A file name, layer name or query in a log event can carry ANSI escapes or
+    a bidi override; the console renderer writes strings as they are. The JSON
+    renderer escapes them already, so this runs only before the console one.
+    """
+    for key, value in event_dict.items():
+        if isinstance(value, str):
+            event_dict[key] = visible(value)
+    return event_dict
+
+
 def configure_logging(log_level: str = "INFO") -> None:
     """Configure structlog with StrataKB processors.
 
@@ -85,14 +102,19 @@ def configure_logging(log_level: str = "INFO") -> None:
     """
     level = getattr(logging, log_level.upper(), logging.INFO)
 
+    if log_level.upper() == "DEBUG":
+        renderers = [terminal_safe_values, structlog.dev.ConsoleRenderer()]
+    else:
+        # json.dumps escapes control and bidi characters (ensure_ascii)
+        renderers = [structlog.processors.JSONRenderer()]
+
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso"),
             sensitive_data_filter,
-            structlog.dev.ConsoleRenderer() if log_level.upper() == "DEBUG"
-            else structlog.processors.JSONRenderer(),
+            *renderers,
         ],
         wrapper_class=structlog.make_filtering_bound_logger(level),
         # stdout carries the MCP protocol on the stdio transport; logs go to stderr
