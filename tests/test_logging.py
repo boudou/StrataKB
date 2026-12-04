@@ -134,6 +134,40 @@ class TestConfigureLogging:
         assert log is not None
 
 
+class TestTerminalSafeLogLines:
+    """A log value cannot send terminal escape codes to stderr (#296)."""
+
+    @pytest.mark.parametrize("log_level", ["DEBUG", "INFO"])
+    def test_control_and_bidi_characters_reach_stderr_escaped(self, capsys, log_level):
+        saved = structlog.get_config()
+        try:
+            # PrintLoggerFactory binds sys.stderr now: capsys's stream
+            configure_logging(log_level)
+            structlog.get_logger().warning(
+                "file_skipped\x1b[2J",
+                file_name="report\x1b[2J‮txt.exe",
+                layer="docs‮",
+            )
+        finally:
+            structlog.configure(**saved)
+
+        err = capsys.readouterr().err
+        assert "file_skipped" in err
+        assert "report" in err
+        assert "\x1b[2J" not in err
+        assert "‮" not in err
+        if log_level == "DEBUG":
+            assert "report\\x1b[2J\\u202etxt.exe" in err
+            assert "docs\\u202e" in err
+
+    def test_non_string_values_pass_through(self):
+        from stratakb.core.logging import terminal_safe_values
+
+        event = {"event": "x\x07", "count": 3, "tags": ["a"]}
+        result = terminal_safe_values(None, "info", event)
+        assert result == {"event": "x\\x07", "count": 3, "tags": ["a"]}
+
+
 class TestMainLogging:
     def test_main_configures_logging_before_building_the_server(self, capsys, monkeypatch):
         """main() configures logging before the first registration logs.
