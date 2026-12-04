@@ -244,7 +244,7 @@ def test_import_exit_codes(tmp_path, monkeypatch, capsys):
 
 async def _add(db_url, root, name):
     p = await add_folder.plan(db_url, root, Options(name=name))
-    assert p.refusal is None, p.refusal
+    assert isinstance(p, add_folder.Plan), p
     with patch("stratakb.knowledge.ingestion.embed_texts", new_callable=AsyncMock) as mock:
         mock.side_effect = fake_embed
         await add_folder.apply(db_url, folder_settings("tester"), p, confirmed=set())
@@ -474,7 +474,7 @@ async def test_export_covers_every_column(folder_db_url):
 async def _assert_folder_unchanged(db_url, root: Path, name: str) -> None:
     """Adding the folder again recognizes every file and embeds nothing."""
     p = await add_folder.plan(db_url, root, Options(name=name))
-    assert p.refusal is None, p.refusal
+    assert isinstance(p, add_folder.Plan), p
     assert p.action == "sync"
     assert p.planned == {"added": 0, "updated": 0, "unchanged": 3, "removed": 0}
     with patch("stratakb.knowledge.ingestion.embed_texts", new_callable=AsyncMock) as embed:
