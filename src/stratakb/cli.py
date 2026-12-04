@@ -6,6 +6,7 @@
     stratakb db up            start a local database in Docker, creating it on first use
     stratakb db down          stop it; its data stays
     stratakb receipt <id>     open a receipt: its quotes in context
+    stratakb --version        print the version and exit
 
 Each subcommand is a subparser and a handler; a new one adds both and
 nothing else. The command owns the terminal (prompts, progress, the report
@@ -29,6 +30,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import structlog
 
+from stratakb import __version__
 from stratakb.core.terminal_text import one_line, terminal_safe_json, visible
 from stratakb.core.urls import url_host_port
 
@@ -117,6 +119,8 @@ def _parser() -> _ArgumentParser:
         description="StrataKB: a layered knowledge base for MCP clients. "
         "With no command, starts the MCP server on stdio.",
     )
+    # argparse prints it to stdout and exits 0 before any config or database is read
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="<command>")
 
     commands.add_parser("serve", help="start the MCP server on stdio (the default)")
