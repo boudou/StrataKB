@@ -44,6 +44,19 @@ def _stored_layer(preset, **overrides) -> dict:
     }
 
 
+DOCS_GROUP_YAML = (
+    "name: runbooks\n"
+    "display_name: Ops Runbooks\n"
+    "sources:\n"
+    "  - {{name: docs, path: {path}}}\n"
+)
+
+
+def _write_codes_csv(path: Path, rows: int) -> None:
+    body = "".join(f"C{i},Reason {i}\n" for i in range(rows))
+    path.write_text("code,name\n" + body, encoding="utf-8")
+
+
 class TestLoadPreset:
     @pytest.mark.parametrize("path", [SEPA_PRESET, ISO_PRESET, PEPS_PRESET])
     def test_example_presets_load(self, path):
@@ -336,6 +349,57 @@ class TestDryRun:
         assert result.group_stats["docs"]["files"] == 1
         assert result.parsed_files == 1
         assert result.errors == []
+
+    def test_dry_run_lists_a_cut_csv(self, tmp_path):
+        import json
+
+        from stratakb.knowledge.parsers import csv_parser
+        from stratakb.knowledge.presets import dry_run_report
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        _write_codes_csv(docs / "codes.csv", 5)
+        (docs / "a.md").write_text("# Failover\n\nSwitch traffic to the standby region.\n")
+        preset = load_preset(_write_preset(tmp_path, DOCS_GROUP_YAML.format(path="docs")))
+        with patch.object(csv_parser, "MAX_ROWS", 2):
+            report = dry_run_report(preset, dry_run_parse(preset))
+
+        docs_stats = report["group_stats"]["docs"]
+        assert docs_stats["flagged"] == [{"file": "codes.csv", "reason": "truncated", "count": 3}]
+        assert docs_stats["files_flagged"] == 1
+        assert report["total_flagged"] == 1
+        assert json.loads(json.dumps(report)) == report
+
+    @pytest.mark.parametrize(
+        ("group_path", "expected"),
+        [("docs", "sub/codes.csv"), ("docs/sub/codes.csv", "codes.csv")],
+    )
+    def test_dry_run_flagged_paths_are_relative_to_the_group(
+        self, tmp_path, group_path, expected
+    ):
+        from stratakb.knowledge.parsers import csv_parser
+        from stratakb.knowledge.presets import dry_run_report
+
+        (tmp_path / "docs" / "sub").mkdir(parents=True)
+        _write_codes_csv(tmp_path / "docs" / "sub" / "codes.csv", 5)
+        preset = load_preset(_write_preset(tmp_path, DOCS_GROUP_YAML.format(path=group_path)))
+        with patch.object(csv_parser, "MAX_ROWS", 2):
+            report = dry_run_report(preset, dry_run_parse(preset))
+
+        assert [r["file"] for r in report["group_stats"]["docs"]["flagged"]] == [expected]
+
+    def test_dry_run_without_cuts_reports_none(self, tmp_path):
+        from stratakb.knowledge.presets import dry_run_report
+
+        docs = tmp_path / "docs"
+        docs.mkdir()
+        (docs / "a.md").write_text("# Failover\n\nSwitch traffic to the standby region.\n")
+        preset = load_preset(_write_preset(tmp_path, DOCS_GROUP_YAML.format(path="docs")))
+        report = dry_run_report(preset, dry_run_parse(preset))
+
+        assert report["group_stats"]["docs"]["flagged"] is None
+        assert report["group_stats"]["docs"]["files_flagged"] == 0
+        assert report["total_flagged"] == 0
 
 
 class TestCreatePresetLayer:
@@ -1019,3 +1083,37 @@ class TestIngestPresetFlagged:
         assert docs["flagged"] == [{"file": "codes.csv", "reason": "truncated", "count": 3}]
         assert docs["files_flagged"] == 1
         assert result["total_flagged"] == 1
+
+    async def test_dry_run_flags_what_the_real_run_flags(self, db_url, cleanup, tmp_path):
+        from stratakb.config import get_settings
+        from stratakb.knowledge.parsers import csv_parser
+        from stratakb.knowledge.presets import dry_run_report, ingest_preset
+
+        name = "test_preset_flagged_dry"
+        cleanup.append(name)
+        path = _write_preset(tmp_path, RUNBOOKS_YAML.format(
+            name=name, description="Cut CSV", chunk_size=800, pattern="'\\bcodes\\b'",
+        ))
+        preset = load_preset(path)
+        assert (await create_preset_layer(db_url, preset))["status"] in ("created", "updated")
+        (tmp_path / "docs" / "sub").mkdir(parents=True)
+        _write_codes_csv(tmp_path / "docs" / "codes.csv", 5)
+        _write_codes_csv(tmp_path / "docs" / "sub" / "more.csv", 4)
+        (tmp_path / "docs" / "a.md").write_text("# Failover\n\nSwitch to the standby.\n")
+        vector = [0.01] * get_settings().embedding_dimensions
+
+        with (
+            patch("stratakb.knowledge.ingestion.embed_texts", new_callable=AsyncMock) as mock,
+            patch.object(csv_parser, "MAX_ROWS", 2),
+        ):
+            mock.side_effect = lambda texts, **_: [vector for _ in texts]
+            dry = dry_run_report(preset, dry_run_parse(preset, tmp_path))
+            real = await ingest_preset(db_url, "fake-key", preset, tmp_path)
+
+        def by_file(rows):
+            return sorted(rows, key=lambda r: r["file"])
+
+        dry_rows = dry["group_stats"]["docs"]["flagged"]
+        assert len(dry_rows) == 2
+        assert by_file(dry_rows) == by_file(real["groups"]["docs"]["flagged"])
+        assert dry["total_flagged"] == real["total_flagged"] == 2

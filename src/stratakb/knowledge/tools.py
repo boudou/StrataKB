@@ -63,7 +63,7 @@ def _ingest_description() -> str:
     count (how many items were left out, null when the parser did not
     count). Reason "probably_scanned": a PDF where more than half the pages
     have an image and under 200 characters of text; it is stored for the
-    text it has. Reason "truncated": A CSV over {rows} rows is stored for
+    text it has. Reason "truncated": a CSV over {rows} rows is stored for
     its first {rows} rows (count: rows left out); a PDF outline over
     {entries} entries or deeper than {depth} levels is read up to those
     limits and the text is stored in full (count: outline entries left
@@ -423,8 +423,10 @@ def register_knowledge_tools(
         strata_ingest_documents returns them); total_flagged counts them.
         Source folders that are missing are skipped and reported together with
         their download link, if the preset gives one. Use dry_run=True to check
-        that all files parse, without embeddings; it also reports which layer
-        settings would change (layer_check). layer_check is 'would_claim'
+        that all files parse, without embeddings; it also lists, per source
+        group, the files a real run would flag (files_flagged and flagged, as
+        above; total_flagged counts them) and reports which layer settings
+        would change (layer_check). layer_check is 'would_claim'
         when a layer with no recorded origin already matches the preset and
         would be marked as made by it, and 'unknown' when the database does
         not answer within 5 seconds.
