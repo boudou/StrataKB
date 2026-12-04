@@ -49,9 +49,12 @@ from stratakb.knowledge.layers import (
 from stratakb.knowledge.limits import max_file_size_error
 from stratakb.knowledge.policy import Verdict, evaluate
 from stratakb.knowledge.selection import (
+    IGNORED_BY_GITIGNORE,
+    SYMLINK,
     FileEntry,
     SelectionResult,
     _fold_enabled,
+    add_git_ignored,
     select_files,
 )
 
@@ -438,7 +441,7 @@ def _removal_reason(path: str, plan: Plan, root: Path) -> str:
         if excluded == path or (excluded.endswith("/") and is_under(path, excluded)):
             return reason
     if plan.selection.mode == "git" and (root / path).exists():
-        return "ignored_by_gitignore"
+        return IGNORED_BY_GITIGNORE
     return "deleted"
 
 
@@ -533,7 +536,7 @@ async def _compare_with_tracked(result: Plan, tracked: dict[str, asyncpg.Record]
     # Only files that passed policy are ever opened
     entries, links = await asyncio.to_thread(_hash_entries, candidates)
     # Before the removal reasons, which read the exclusions
-    selection.excluded.extend((rel, "symlink") for rel in links)
+    selection.excluded.extend((rel, SYMLINK) for rel in links)
     result.entries = entries
 
     added = updated = unchanged = 0
@@ -568,16 +571,30 @@ async def _compare_with_tracked(result: Plan, tracked: dict[str, asyncpg.Record]
         result.needs.add("large_run")
 
 
-def _nothing_to_add_hint(root: str, selection: SelectionResult) -> str:
-    """Why a new layer gets no file: git's ignore rules when they hide them all."""
-    ignored = 0
-    git_root = None
+async def _refuse_empty(result: Plan, max_bytes: int) -> None:
+    """Refuse a new layer without files, and list the files git ignores there."""
+    if result.action != "create" or result.entries:
+        return
+    selection = result.selection
+    addable = 0
     if selection.mode == "git":
-        ignored = sum(1 for _, reason in selection.excluded if reason == "ignored_by_gitignore")
-        git_root = selection.git_root
-    if ignored == 0:
+        candidates = await asyncio.to_thread(add_git_ignored, Path(result.root), selection)
+        addable = sum(1 for e in candidates if evaluate(e, max_bytes).ingest)
+    # The only refusal the exclusions explain
+    raise _RefusedError(
+        "nothing_to_add",
+        _nothing_to_add_hint(result.root, selection, addable),
+        selection.excluded,
+    )
+
+
+def _nothing_to_add_hint(root: str, selection: SelectionResult, addable: int) -> str:
+    """Why a new layer gets no file: git's ignore rules when un-ignoring would add a file."""
+    if addable == 0:
         return f"No file in {root} can be added: every file is excluded or skipped."
+    ignored = sum(1 for _, reason in selection.excluded if reason == IGNORED_BY_GITIGNORE)
     files = "1 file" if ignored == 1 else f"{ignored} files"
+    git_root = selection.git_root
     repository = f" of the repository at {git_root}" if git_root else ""
     return (
         f"No file in {root} can be added: git ignores {files} here, by the ignore rules"
@@ -587,15 +604,8 @@ def _nothing_to_add_hint(root: str, selection: SelectionResult) -> str:
 
 
 def _finish(result: Plan, options: Options) -> None:
-    """Refuse a new layer without files; set the display name and description."""
+    """Set the display name and description."""
     root = result.root
-    if result.action == "create" and not result.entries:
-        # The only refusal the exclusions explain
-        raise _RefusedError(
-            "nothing_to_add",
-            _nothing_to_add_hint(root, result.selection),
-            result.selection.excluded,
-        )
     if result.action == "create":
         result.display_name = Path(root).name[:_DISPLAY_NAME_MAX] or slugify("", root)
         result.description = (
@@ -638,6 +648,7 @@ async def plan(database_url: str, path: str | os.PathLike, options: Options) -> 
             await tracked_files(database_url, layer_id, root) if layer_id is not None else {}
         )
         await _compare_with_tracked(result, tracked)
+        await _refuse_empty(result, max_bytes)
         _finish(result, options)
     except _RefusedError as refusal:
         return Refusal(
