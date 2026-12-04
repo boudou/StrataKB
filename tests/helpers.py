@@ -7,12 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
+
+import pytest
 
 if TYPE_CHECKING:
     from mcp.server.fastmcp import FastMCP
@@ -141,6 +145,15 @@ def write_file(path: Path, text: str = "# Doc\n\nSome text about the topic.\n") 
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+# Skips a test where git is not installed
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+
+
+def run_git(root: Path, *args: str) -> None:
+    """Run one git command in root; fail the test when it fails."""
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
 
 
 def locked_read_bytes(name: str):
