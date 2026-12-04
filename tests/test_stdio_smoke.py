@@ -112,8 +112,12 @@ def test_stdio_session_carries_only_json_rpc():
 
         server.send({"method": "notifications/initialized"})
         server.send({"id": 2, "method": "tools/list"})
-        names = {tool["name"] for tool in server.reply(2)["result"]["tools"]}
-        assert {"strata_search", "strata_ask", "strata_apply_preset"} <= names
+        tools = {tool["name"]: tool for tool in server.reply(2)["result"]["tools"]}
+        assert {"strata_search", "strata_ask", "strata_apply_preset"} <= tools.keys()
+        # The embedding server here is loopback, so strata_search stays closed
+        annotations = tools["strata_search"]["annotations"]
+        assert annotations["readOnlyHint"] is True
+        assert annotations["openWorldHint"] is False
 
         server.send({
             "id": 3,
