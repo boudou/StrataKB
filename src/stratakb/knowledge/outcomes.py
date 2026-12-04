@@ -44,8 +44,7 @@ class FileOutcome:
     allowed pairs; any other pair raises ValueError.
     count: how many items the parser's limit left out of a flagged file (CSV
     rows, PDF outline entries, OpenAPI schema properties); None when not
-    counted. A count on any other outcome, or below 1,
-    raises ValueError.
+    counted. A count on any other outcome, or below 1, raises ValueError.
     stored: how a flagged file was stored, "added" or "updated"; required on a
     flagged file, and on any other outcome a value raises ValueError.
     """
@@ -128,7 +127,12 @@ class IngestionResult:
     def flagged_rows(self) -> list[dict] | None:
         """The flagged list strata_ingest_documents and strata_apply_preset return."""
         return [
-            {"file": f.relative_path, "reason": f.reason, "count": f.count}
+            flagged_row(f.relative_path, f.reason, f.count)
             for f in self.files
             if f.outcome == "flagged"
         ] or None
+
+
+def flagged_row(relative_path: str, reason: Reason | None, count: int | None) -> dict:
+    """One flagged row, as IngestionResult.flagged_rows and a preset dry run report it."""
+    return {"file": relative_path, "reason": reason, "count": count}

@@ -58,6 +58,7 @@ from stratakb.knowledge.layers import (
     may_claim,
     update_layer,
 )
+from stratakb.knowledge.outcomes import flagged_row
 from stratakb.knowledge.policy import is_secret_name
 
 if TYPE_CHECKING:
@@ -253,6 +254,8 @@ class DryRunResult:
     parsed_files: int = 0
     failed_files: int = 0
     total_chunks: int = 0
+    # Files a real run would store but flag (cut at a limit, probably scanned)
+    total_flagged: int = 0
     errors: list[dict] = field(default_factory=list)
     group_stats: dict[str, dict] = field(default_factory=dict)
 
@@ -265,7 +268,8 @@ def dry_run_parse(preset: LayerPreset, root: Path | None = None) -> DryRunResult
         root: Documents root; defaults to the preset's own root.
 
     Returns:
-        DryRunResult with file counts, chunk estimates, and any errors.
+        DryRunResult with file counts, chunk estimates, the files a real run
+        would flag, and any errors.
     """
     root = root or preset.root or Path(".")
     result = DryRunResult()
@@ -276,6 +280,7 @@ def dry_run_parse(preset: LayerPreset, root: Path | None = None) -> DryRunResult
         result.parsed_files += group_result["parsed"]
         result.failed_files += group_result["failed"]
         result.total_chunks += group_result["chunks"]
+        result.total_flagged += len(group_result["flagged"])
         result.errors.extend(group_result["errors"])
         result.group_stats[group.name] = group_result
 
@@ -299,12 +304,15 @@ def dry_run_report(preset: LayerPreset, result: DryRunResult) -> dict:
         "parsed_files": result.parsed_files,
         "failed_files": result.failed_files,
         "total_chunks": result.total_chunks,
+        "total_flagged": result.total_flagged,
         "group_stats": {
             name: {
                 "files": stats["files"],
                 "parsed": stats["parsed"],
                 "failed": stats["failed"],
                 "chunks": stats["chunks"],
+                "files_flagged": len(stats["flagged"]),
+                "flagged": stats["flagged"] or None,
             }
             for name, stats in result.group_stats.items()
         },
@@ -321,6 +329,7 @@ def _parse_source_group(preset: LayerPreset, root: Path, group: SourceGroup) -> 
         "parsed": 0,
         "failed": 0,
         "chunks": 0,
+        "flagged": [],
         "errors": [],
     }
 
@@ -356,6 +365,14 @@ def _parse_source_group(preset: LayerPreset, root: Path, group: SourceGroup) -> 
         )
         stats["parsed"] += 1
         stats["chunks"] += len(chunks)
+        # A real run drops a file without chunks as no_text before flagging it
+        if parsed.flag is not None and chunks:
+            rel = (
+                file_path.name
+                if source_path.is_file()
+                else file_path.relative_to(source_path).as_posix()
+            )
+            stats["flagged"].append(flagged_row(rel, parsed.flag.reason, parsed.flag.count))
 
     return stats
 
