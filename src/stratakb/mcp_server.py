@@ -238,8 +238,36 @@ def build_server(settings: Settings) -> FastMCP:
     register_database_tools(mcp, settings.database_url, settings.readonly_database_url)
     register_learning_tools(mcp, settings.database_url)
     _register_admin_tools(mcp, settings)
+    _mark_open_world(mcp, settings)
     _register_prompts(mcp)
     return mcp
+
+
+# The tools that send content to each kind of outbound provider: embedding
+# runs on every search, ask and ingest; only strata_ask rewrites the question
+_EMBEDDING_TOOLS = (
+    "strata_search",
+    "strata_ask",
+    "strata_ingest_documents",
+    "strata_apply_preset",
+)
+_REWRITE_TOOLS = ("strata_ask",)
+
+
+def _mark_open_world(mcp: FastMCP, settings: Settings) -> None:
+    """Set openWorldHint on the tools that send content to an outbound provider.
+
+    Reads the same report as strata_admin_health's outbound list. With
+    STRATA_LOCAL_ONLY on nothing is sent, so every tool stays closed.
+    """
+    if settings.strata_local_only:
+        return
+    for provider in outbound_providers(settings):
+        names = _EMBEDDING_TOOLS if provider.provider == "embeddings" else _REWRITE_TOOLS
+        for name in names:
+            # FastMCP 1.x has no public lookup; list_tools returns these objects as is
+            tool = mcp._tool_manager.get_tool(name)
+            tool.annotations = tool.annotations.model_copy(update={"openWorldHint": True})
 
 
 def _register_prompts(mcp: FastMCP) -> None:
@@ -371,7 +399,14 @@ def _register_admin_tools(mcp: FastMCP, settings: Settings) -> None:
     # User Management Tools
     # ==========================================
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+    @mcp.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=True,
+            openWorldHint=False,
+        ),
+    )
     @require_role("viewer")
     @log_tool_call
     async def strata_whoami() -> dict:
