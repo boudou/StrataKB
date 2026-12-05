@@ -61,7 +61,7 @@ flowchart LR
 
 ## Reporting bugs
 
-Open an issue with the steps to reproduce, what you expected, what happened, your OS, and your MCP client. For ingestion problems, a minimal sample file helps most.
+Open an issue with the steps to reproduce, what you expected, what happened, your OS, your MCP client, and the output of `uv run stratakb --version`. For ingestion problems, a minimal sample file helps most.
 
 ## License
 
