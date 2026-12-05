@@ -13,7 +13,7 @@ labels: bug
 2.
 
 **Environment**
-- StrataKB version or commit:
+- StrataKB version (`stratakb --version`) or commit:
 - MCP client:
 - OS:
 - Embedding backend (local / openai):
