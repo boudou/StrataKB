@@ -76,6 +76,8 @@ Notable changes to StrataKB. The format follows [Keep a Changelog](https://keepa
 - `strata_apply_preset` and `scripts/apply_preset.py` list the files each group stored but flagged (`files_flagged`, `flagged`, and `total_flagged` for the run), in the same shape as `strata_ingest_documents`. The ingest tool description names every flag cause with its limit (CSV rows, PDF outline entries and depth, OpenAPI schema properties).
 - Every tool declares MCP annotations: the search, ask, verify, receipt, listing, status, health, audit and SQL tools are read-only, and deleting a layer, ingesting, applying a preset, resetting learning and updating a role are marked destructive, so a client can warn before them.
 - The server reports the StrataKB version to clients when they connect (it reported the MCP SDK's version), and `strata_admin_health` has a `version` field.
+- `stratakb --version` prints the installed version and exits, without reading the configuration or the database.
+- A preset dry run (`strata_apply_preset` with `dry_run`, `scripts/apply_preset.py --dry-run`) lists the files a real run would store but flag, in the same shape as the real run (`files_flagged` and `flagged` per group, `total_flagged`), so a CSV over the row limit shows up before anything is written.
 
 ### Changed
 
@@ -143,6 +145,7 @@ Notable changes to StrataKB. The format follows [Keep a Changelog](https://keepa
 - A database or endpoint URL with more than one `@` before the host is refused: asyncpg and the URL checks read different hosts from it. `stratakb` then names the target as `unknown host` and says to percent-encode `@`, `/`, `?` and `#` in the user name, password or query (`%40`, `%2F`, `%3F`, `%23`). Such an endpoint counts as outbound.
 - The missing-name check reads settings written with a sign (`$X`, `${X}`, `%X%`, `X=`) at any length and in every question, and settings written in words (`export X`, `the X and Y variables`, `the X setting`) also in the plural, but no longer counts a common acronym that way, so `export JSON` and `the TLS setting` name nothing.
 - `stratakb receipt` prints `Verification when issued, <date>: …; each quote's status below is checked now`, so a quote that changed since is not read against a current result. The always-zero flags count is gone.
+- `openWorldHint` follows the configured outbound providers: with an outside embedding service, `strata_search`, `strata_ask`, `strata_ingest_documents` and `strata_apply_preset` declare an open world, and with outside query rewriting, `strata_ask` does. With `STRATA_LOCAL_ONLY` on or nothing outbound, every tool stays closed. `strata_whoami` is no longer marked read-only: its first call creates the caller's user record, so it declares a non-destructive, idempotent write.
 
 ### Fixed
 
@@ -212,6 +215,7 @@ Notable changes to StrataKB. The format follows [Keep a Changelog](https://keepa
 - An extractive answer dropped a quotable sentence of 1,000 to 2,000 characters, because the document read stopped too early, and said nothing in the knowledge base answered the question when the only match was too long to quote. It now reads far enough. When nothing is quotable, the note says where each long sentence starts (file, line, page) with a matching `next_step`. A named clause holding only its heading gets its own note, a single letter after a label such as `Annex` ends a sentence, and a reranker that fails to load says so and points at Troubleshooting.
 - `embed_texts` takes the OpenAI key from the settings when no key is passed; a caller passing only the settings was refused with "OpenAI API key not configured". Re-embedding reports the model the OpenAI backend actually uses.
 - `stratakb add` on a folder that the enclosing git repository ignores gave `nothing_to_add` with no reason. It now lists the ignored files under `ignored_by_gitignore`, names the repository and says how to add them anyway.
+- `stratakb add` blamed the git ignore rules for an empty folder whenever any file was ignored, even when un-ignoring it would add nothing, and listed an ignored file under a folder already reported as excluded. It now names git only when an ignored file would be added, folds ignored files into their excluded folder's entry, and lists the ignored files when git kept files that policy then skipped.
 
 ### Security
 
@@ -231,3 +235,4 @@ Notable changes to StrataKB. The format follows [Keep a Changelog](https://keepa
 - A malformed database URL whose unencoded password holds a `/`, `?` or `#` no longer puts the user and the start of the password into the `creating_db_pool` log line, the `stratakb add` and `stratakb receipt` messages or the add plan; such a URL is reported as `unknown host`.
 - An endpoint URL with an unencoded `/`, `?` or `#` in its password no longer shows its user name as the destination in the egress log and `strata_admin_health`: it shows `unknown host`, counts as leaving the machine (`STRATA_LOCAL_ONLY` refuses it), and `stratakb db up` reads no host from it either.
 - The `stratakb` confirmation prompt, usage errors, `db up` messages and setup notices wrote their text unescaped, so a folder name holding terminal escape codes could rewrite the screen just before the user answered. Every line the command writes now goes through the same escaping, and a newline in a folder name cannot fake a second prompt line.
+- With `LOG_LEVEL=DEBUG`, the console log lines on stderr wrote file names, layer names and queries unescaped, so terminal escape codes in them reached the terminal or a client showing the server's stderr. String values are now escaped before rendering; the JSON log lines already were.
