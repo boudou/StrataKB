@@ -95,10 +95,14 @@ class _SectionParser(HTMLParser):
     The page title (the first <title> outside an <svg>) is not section text; it
     is kept in self.title. A <title> inside an <svg> is ordinary text, except
     inside a heading, where it is left out of the heading text (an icon's label).
-    An SVG title left open ends at </svg> or at the end of its heading.
+    An SVG title left open ends at </svg> or at an HTML block boundary.
     """
 
     _HEADING_TAGS = {"h1", "h2", "h3"}
+    _HTML_BLOCKS = _HEADING_TAGS | {
+        "h4", "h5", "h6", "body", "br", "div", "li", "p", "tr", "table", "ul", "ol",
+        "article", "aside", "footer", "header", "main", "nav", "section", "pre", "blockquote",
+    }
 
     def __init__(self):
         super().__init__()
@@ -111,22 +115,36 @@ class _SectionParser(HTMLParser):
         self._heading_text: list[str] = []
         self._skip_tags = {"script", "style", "nav", "footer", "header"}
         self._skip_depth: int = 0
-        self._svg_depth: int = 0
-        self._in_page_title: bool = False
-        self._in_svg_title: bool = False
+        # Track only SVG, foreignObject and titles. The outer HTML stays on the stack.
+        self._context = ["html"]
         self._title_parts: list[str] = []
         self._h1_context = ""
         self._h2_context = ""
 
+    def _pop_svg_context(self):
+        # Keep an SVG title apart from the text that follows, however it ended.
+        if self._context.pop() == "svg_title" and not self._skip_depth:
+            self._current_text.append("\n")
+
+    def _html_boundary(self):
+        # An HTML block ends even nested unclosed SVGs, but a foreignObject can
+        # contain HTML without ending its enclosing SVG.
+        while self._context[-1] in ("svg", "svg_title"):
+            self._pop_svg_context()
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
         tag = tag.lower()
-        # Count <svg> nesting before the skip check, so it stays right inside skipped tags
-        if tag == "svg":
-            self._svg_depth += 1
-        elif tag == "title" and self._svg_depth == 0:
-            self._in_page_title = True
-            self._title_parts = []
-            return
+        # Track context even inside skipped tags.
+        if tag in self._HTML_BLOCKS:
+            self._html_boundary()
+        elif tag == "svg" or (tag == "foreignobject" and self._context[-1] == "svg"):
+            self._context.append(tag)
+        elif tag == "title":
+            if self._context[-1] == "html":
+                self._context.append("page_title")
+                self._title_parts = []
+                return
+            self._context.append("svg_title")
         if tag in self._skip_tags:
             self._skip_depth += 1
             return
@@ -140,45 +158,39 @@ class _SectionParser(HTMLParser):
             self._heading_text = []
             self._current_level = int(tag[1])
 
-        if tag == "title":
-            self._in_svg_title = True
-            self._current_text.append("\n")
-        elif tag in ("br", "p", "div", "li", "tr"):
+        if tag in ("title", "br", "p", "div", "li", "tr"):
             self._current_text.append("\n")
 
     def set_cdata_mode(self, elem: str, **kwargs):
-        # A <title> inside an <svg> holds markup, as in browsers. Read as raw text,
-        # an unclosed one would swallow the rest of the page up to a </title>
-        if elem.lower() == "title" and self._svg_depth > 0:
+        # HTMLParser calls this private hook after handle_starttag. Only a page
+        # title needs RCDATA. Inside SVG we need callbacks for markup such as
+        # </svg> and <h1> even when </title> is missing.
+        if elem.lower() == "title" and self._context[-1] == "svg_title":
             return
         super().set_cdata_mode(elem, **kwargs)
 
     def handle_endtag(self, tag: str):
         tag = tag.lower()
-        if tag == "svg":
-            self._svg_depth = max(0, self._svg_depth - 1)
-            # </svg> also ends an SVG title left open
-            if self._in_svg_title and self._skip_depth == 0:
-                self._in_svg_title = False
-                self._current_text.append("\n")
-        elif tag == "title" and self._in_page_title:
-            self._in_page_title = False
+        if tag in self._HTML_BLOCKS:
+            self._html_boundary()
+        elif tag == "title" and self._context[-1] == "page_title":
+            self._context.pop()
             if not self.title:
                 self.title = _WHITESPACE.sub(" ", "".join(self._title_parts)).strip()
             return
+        elif tag in ("title", "svg", "foreignobject"):
+            while self._context[-1] == "svg_title":
+                self._pop_svg_context()
+            if self._context[-1] == tag:
+                self._context.pop()
         if tag in self._skip_tags:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
         if self._skip_depth > 0:
             return
 
-        if tag == "title":
-            # An SVG title is text: keep it apart from the text after it
-            self._in_svg_title = False
-            self._current_text.append("\n")
-        elif tag in self._HEADING_TAGS and self._in_heading:
+        if tag in self._HEADING_TAGS and self._in_heading:
             self._in_heading = False
-            self._in_svg_title = False
             self._current_heading = " ".join(self._heading_text).strip()
 
             if self._current_level == 1:
@@ -188,12 +200,12 @@ class _SectionParser(HTMLParser):
                 self._h2_context = self._current_heading
 
     def handle_data(self, data: str):
-        if self._in_page_title:
+        if self._context[-1] == "page_title":
             self._title_parts.append(data)
             return
         if self._skip_depth > 0:
             return
-        if self._in_heading and self._in_svg_title:
+        if self._in_heading and self._context[-1] == "svg_title":
             # An icon's label is not heading text
             return
         (self._heading_text if self._in_heading else self._current_text).append(data)
