@@ -718,6 +718,61 @@ class TestHTMLParser:
             (["A"], "# A\n\nz"),
         ]
 
+    @pytest.mark.parametrize("before_heading", ["", "</p>"])
+    def test_heading_ends_unclosed_svg_title(self, tmp_path, before_heading):
+        result = self._parse(
+            tmp_path, f"<p>x<svg><title>Chart{before_heading}<h1>A</h1><p>z</p>"
+        )
+        assert [(p.section_path, p.text) for p in result.pages] == [
+            ([], "x\nChart"),
+            (["A"], "# A\n\nz"),
+        ]
+
+    def test_page_title_after_unclosed_svg(self, tmp_path):
+        result = self._parse(
+            tmp_path, "<body>Intro<svg><path/><h1>One</h1><p>a</p><title>Late</title>"
+        )
+        assert [(p.section_path, p.text) for p in result.pages] == [
+            (["Late"], "Intro"),
+            (["One"], "# One\n\na"),
+        ]
+
+    @pytest.mark.parametrize("markup", [
+        "<svg><svg><path/><p>",
+        "<div><svg><svg></div>",
+        "<nav><svg><svg></nav>",
+    ])
+    def test_html_block_ends_all_unclosed_svg_levels(self, tmp_path, markup):
+        result = self._parse(tmp_path, f"{markup}Body<title>Page</title>")
+        assert [(p.section_path, p.text) for p in result.pages] == [(["Page"], "Body")]
+
+    @pytest.mark.parametrize("nested", ["<title>inner", "<svg><path/>"])
+    def test_heading_ends_nested_unclosed_svg_titles(self, tmp_path, nested):
+        result = self._parse(
+            tmp_path, f"<svg><title>Chart{nested}<h1>A</h1><p>z</p><title>Late</title>"
+        )
+        assert [p.section_path for p in result.pages] == [["Late"], ["A"]]
+        assert result.pages[1].text == "# A\n\nz"
+
+    def test_foreign_object_keeps_outer_svg_open(self, tmp_path):
+        result = self._parse(
+            tmp_path,
+            "<svg><foreignObject><div>Text</div></foreignObject>"
+            "<svg></svg><title>Label</title></svg><title>Page</title>",
+        )
+        assert [(p.section_path, p.text) for p in result.pages] == [(["Page"], "Text\nLabel")]
+
+    def test_svg_title_parses_markup(self, tmp_path):
+        from html.parser import HTMLParser
+
+        # Guard the private HTMLParser.set_cdata_mode hook on Python upgrades.
+        assert callable(HTMLParser.set_cdata_mode)
+        result = self._parse(
+            tmp_path,
+            "<title>A &amp; B</title><svg><title>A <b>chart</b></title></svg>",
+        )
+        assert [(p.section_path, p.text) for p in result.pages] == [(["A & B"], "A chart")]
+
     def test_title_without_head_element(self, tmp_path):
         result = self._parse(tmp_path, "<!doctype html><title>Doc</title><p>text</p>")
         assert [(p.section_path, p.text) for p in result.pages] == [(["Doc"], "text")]

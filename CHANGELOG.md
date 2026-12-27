@@ -216,6 +216,7 @@ Notable changes to StrataKB. The format follows [Keep a Changelog](https://keepa
 - `embed_texts` takes the OpenAI key from the settings when no key is passed; a caller passing only the settings was refused with "OpenAI API key not configured". Re-embedding reports the model the OpenAI backend actually uses.
 - `stratakb add` on a folder that the enclosing git repository ignores gave `nothing_to_add` with no reason. It now lists the ignored files under `ignored_by_gitignore`, names the repository and says how to add them anyway.
 - `stratakb add` blamed the git ignore rules for an empty folder whenever any file was ignored, even when un-ignoring it would add nothing, and listed an ignored file under a folder already reported as excluded. It now names git only when an ignored file would be added, folds ignored files into their excluded folder's entry, and lists the ignored files when git kept files that policy then skipped.
+- An unclosed inline SVG or SVG `<title>` no longer hides later HTML headings or turns the page title into section text.
 
 ### Security
 
